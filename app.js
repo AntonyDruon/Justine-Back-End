@@ -341,8 +341,22 @@ app.get('/api/admin/articles', authAdmin, async (req, res) => {
   }
 });
 
+const ANALYTICS_PERIODS = {
+  '1h': { sql: '1 HOUR', label: '1 heure' },
+  '24h': { sql: '24 HOUR', label: '24 heures' },
+  '7d': { sql: '7 DAY', label: '7 jours' },
+  '30d': { sql: '30 DAY', label: '30 jours' },
+  '6m': { sql: '6 MONTH', label: '6 mois' },
+  '1y': { sql: '1 YEAR', label: '1 an' },
+};
+
 app.get('/api/admin/analytics', authAdmin, async (req, res) => {
   try {
+    const requestedPeriod = String(req.query.period || '30d');
+    const period = ANALYTICS_PERIODS[requestedPeriod] ? requestedPeriod : '30d';
+    const interval = ANALYTICS_PERIODS[period].sql;
+    const periodFilter = `created_at >= DATE_SUB(NOW(), INTERVAL ${interval})`;
+
     const [summaryRows] = await db.execute(
       `
       SELECT
@@ -352,7 +366,7 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
         SUM(event_name = 'contact_click') AS contact_clicks,
         SUM(event_name = 'contact_submit_success') AS contact_submits
       FROM analytics_events
-      WHERE created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+      WHERE ${periodFilter}
       `
     );
 
@@ -362,7 +376,7 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
       FROM analytics_events
       WHERE event_name = 'page_view'
         AND page IS NOT NULL
-        AND created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+        AND ${periodFilter}
       GROUP BY page
       ORDER BY views DESC
       LIMIT 10
@@ -375,7 +389,7 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
       FROM analytics_events
       WHERE event_name = 'article_view'
         AND article_slug IS NOT NULL
-        AND created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+        AND ${periodFilter}
       GROUP BY article_slug
       ORDER BY views DESC
       LIMIT 10
@@ -387,7 +401,7 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
       SELECT device, COUNT(*) AS total
       FROM analytics_events
       WHERE device IS NOT NULL
-        AND created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+        AND ${periodFilter}
       GROUP BY device
       ORDER BY total DESC
       `
@@ -399,7 +413,7 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
       FROM analytics_events
       WHERE referrer IS NOT NULL
         AND referrer != ''
-        AND created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+        AND ${periodFilter}
       GROUP BY referrer
       ORDER BY total DESC
       LIMIT 10
@@ -408,7 +422,12 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
 
     res.json({
       success: true,
-      period: '30d',
+      period,
+      period_label: ANALYTICS_PERIODS[period].label,
+      available_periods: Object.entries(ANALYTICS_PERIODS).map(([value, config]) => ({
+        value,
+        label: config.label,
+      })),
       summary: summaryRows[0] || {},
       top_pages: topPages,
       top_articles: topArticles,
