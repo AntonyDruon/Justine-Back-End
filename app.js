@@ -204,19 +204,104 @@ app.get('/api/test', (req, res) => {
   });
 });
 
+// --- Filtre des stats : robots et visites de la maison (ajouté le 16/10/2026) ---
+const BOT_UA_REGEX = /bot|crawl|spider|slurp|headless|inspectiontool|collector|lighthouse|pagespeed|preview|scrap|python|curl|wget|axios|node-fetch|go-http|java\/|httpclient|phantom|puppeteer|playwright|selenium|facebookexternalhit|embedly|whatsapp|monitor|uptime/i;
+function isLikelyBot(userAgent) {
+  if (!userAgent || userAgent.length < 30) return true;
+  if (BOT_UA_REGEX.test(userAgent)) return true;
+  // Navigateurs Chrome très anciens (< 110) : quasi toujours des robots qui imitent un navigateur
+  const chrome = userAgent.match(/Chrome\/(\d+)\./);
+  if (chrome && Number(chrome[1]) < 110 && !/Android|iPhone|iPad/.test(userAgent)) return true;
+  return false;
+}
+const excludedIps = new Set(
+  String(process.env.ANALYTICS_EXCLUDED_IPS || '').split(',').map((ip) => ip.trim()).filter(Boolean)
+);
+let homeIp = null;
+async function refreshHomeIp() {
+  try {
+    const r = await fetch('https://api.ipify.org', { signal: AbortSignal.timeout(5000) });
+    const ip = (await r.text()).trim();
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) homeIp = ip;
+  } catch (e) { /* on garde la dernière valeur connue */ }
+}
+refreshHomeIp();
+setInterval(refreshHomeIp, 60 * 60 * 1000).unref();
+function isExcludedIp(ip) {
+  const clean = String(ip || '').replace(/^::ffff:/, '');
+  if (!clean) return false;
+  if (clean === homeIp || excludedIps.has(clean)) return true;
+  return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$)/.test(clean);
+}
+
+const ANALYTICS_EVENTS = new Set([
+  'visit_start',
+  'page_view',
+  'article_view',
+  'article_progress',
+  'article_click',
+  'engagement',
+  'contact_click',
+  'email_click',
+  'phone_click',
+  'linkedin_click',
+  'outbound_click',
+  'contact_submit_success',
+]);
+
+const OWN_HOST_REGEX = /(^|\.)justinepalloleduc-avocat\.fr$/i;
+
+function normalizeSource(referrer, utmSource) {
+  const utm = String(utmSource || '').trim().toLowerCase();
+  if (utm) {
+    if (/linkedin|lnkd/.test(utm)) return 'LinkedIn';
+    if (/google/.test(utm)) return 'Google';
+    if (/bing/.test(utm)) return 'Bing';
+    if (/mail|newsletter/.test(utm)) return 'Email';
+    return utm.slice(0, 40);
+  }
+  const ref = String(referrer || '').trim().toLowerCase();
+  if (!ref) return 'Accès direct';
+  let host = ref;
+  try {
+    host = new URL(ref).hostname || ref;
+  } catch (error) {
+    host = ref.replace(/^[a-z-]+:\/\//, '').split('/')[0];
+  }
+  host = host.replace(/^www\./, '');
+  if (/linkedin|lnkd\.in/.test(ref)) return 'LinkedIn';
+  if (/(^|\.)google\./.test(host) || ref.includes('com.google')) return 'Google';
+  if (/(^|\.)bing\.com$/.test(host)) return 'Bing';
+  if (/qwant|duckduckgo|ecosia|yahoo|yandex|startpage|brave/.test(host)) return 'Autre moteur';
+  if (/chatgpt|openai|perplexity|claude\.ai|gemini|copilot|mistral/.test(host)) return 'Assistant IA';
+  if (/facebook|instagram|^t\.co$|twitter|x\.com|whatsapp|threads/.test(host)) return 'Réseaux sociaux';
+  if (/mail|outlook|gmail/.test(host)) return 'Email';
+  if (OWN_HOST_REGEX.test(host)) return 'Interne';
+  return host.slice(0, 60);
+}
+
+function cleanText(value, max) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).replace(/\s+/g, ' ').trim();
+  return text ? text.slice(0, max) : null;
+}
+
 app.post('/api/analytics', analyticsLimiter, async (req, res) => {
   try {
-    const allowedEvents = new Set([
-      'page_view',
-      'article_view',
-      'contact_click',
-      'contact_submit_success',
-    ]);
-
-    const { event_name, page, article_slug, referrer, device } = req.body;
+    const {
+      event_name,
+      page,
+      article_slug,
+      referrer,
+      device,
+      session_id,
+      value,
+      target,
+      utm_source,
+    } = req.body || {};
     const eventName = String(event_name || '').trim();
 
-    if (!allowedEvents.has(eventName)) {
+    if (!ANALYTICS_EVENTS.has(eventName)) {
       return res.status(400).json({
         success: false,
         message: 'Événement analytics invalide'
@@ -224,21 +309,36 @@ app.post('/api/analytics', analyticsLimiter, async (req, res) => {
     }
 
     const userAgent = req.get('user-agent') || '';
-    const detectedDevice = device || getDeviceFromUserAgent(userAgent);
+
+    if (isLikelyBot(userAgent) || isExcludedIp(req.ip)) {
+      return res.status(204).send();
+    }
+
+    const detectedDevice = ['mobile', 'tablet', 'desktop'].includes(device)
+      ? device
+      : getDeviceFromUserAgent(userAgent);
+    const sessionId = /^[a-z0-9-]{8,40}$/i.test(String(session_id || '')) ? String(session_id) : null;
+    let numericValue = Number.parseInt(value, 10);
+    numericValue = Number.isFinite(numericValue) ? Math.min(Math.max(numericValue, 0), 3600) : null;
+    const cleanReferrer = cleanText(referrer, 500);
 
     await db.execute(
       `
       INSERT INTO analytics_events
-        (event_name, page, article_slug, referrer, device, user_agent)
-      VALUES (?, ?, ?, ?, ?, ?)
+        (event_name, page, article_slug, referrer, source, device, user_agent, session_id, value, target)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       [
         eventName,
-        page || null,
-        article_slug || null,
-        referrer || null,
+        cleanText(page, 255),
+        cleanText(article_slug, 255),
+        cleanReferrer,
+        normalizeSource(cleanReferrer, utm_source),
         detectedDevice || null,
-        userAgent || null
+        userAgent || null,
+        sessionId,
+        numericValue,
+        cleanText(target, 255)
       ]
     );
 
@@ -251,6 +351,7 @@ app.post('/api/analytics', analyticsLimiter, async (req, res) => {
     });
   }
 });
+
 
 app.post('/api/admin/login', adminLoginLimiter, async (req, res) => {
   try {
@@ -356,68 +457,106 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
     const period = ANALYTICS_PERIODS[requestedPeriod] ? requestedPeriod : '30d';
     const interval = ANALYTICS_PERIODS[period].sql;
     const periodFilter = `created_at >= DATE_SUB(NOW(), INTERVAL ${interval})`;
+    const contactEvents = `('contact_click', 'email_click', 'phone_click')`;
+    const firstEventJoin = `
+      FROM analytics_events e
+      JOIN (
+        SELECT session_id, MIN(id) AS first_id
+        FROM analytics_events
+        WHERE session_id IS NOT NULL AND ${periodFilter}
+        GROUP BY session_id
+      ) f ON e.id = f.first_id
+    `;
 
-    const [summaryRows] = await db.execute(
+    const [[summary]] = await db.query(
       `
       SELECT
         COUNT(*) AS total_events,
+        COUNT(DISTINCT session_id) AS visits,
         SUM(event_name = 'page_view') AS page_views,
         SUM(event_name = 'article_view') AS article_views,
-        SUM(event_name = 'contact_click') AS contact_clicks,
-        SUM(event_name = 'contact_submit_success') AS contact_submits
+        COUNT(DISTINCT CASE WHEN event_name = 'article_view' THEN session_id END) AS article_visits,
+        SUM(event_name IN ${contactEvents}) AS contact_clicks,
+        COUNT(DISTINCT CASE WHEN event_name IN ${contactEvents} THEN session_id END) AS contact_visits,
+        SUM(event_name = 'contact_submit_success') AS contact_submits,
+        COUNT(DISTINCT CASE WHEN event_name = 'contact_submit_success' THEN session_id END) AS submit_visits,
+        COALESCE(SUM(CASE WHEN event_name = 'engagement' THEN value END), 0) AS engaged_seconds,
+        COUNT(DISTINCT CASE WHEN event_name = 'engagement' THEN session_id END) AS engaged_visits
       FROM analytics_events
       WHERE ${periodFilter}
       `
     );
 
-    const [topPages] = await db.execute(
+    const [daily] = await db.query(
       `
-      SELECT page, COUNT(*) AS views
+      SELECT DATE_FORMAT(created_at, '%Y-%m-%d') AS day, COUNT(DISTINCT session_id) AS visits
       FROM analytics_events
-      WHERE event_name = 'page_view'
-        AND page IS NOT NULL
-        AND ${periodFilter}
+      WHERE ${periodFilter}
+      GROUP BY day
+      ORDER BY day
+      `
+    );
+
+    const [sources] = await db.query(
+      `SELECT COALESCE(e.source, 'Accès direct') AS source, COUNT(*) AS visits ${firstEventJoin}
+       GROUP BY source ORDER BY visits DESC LIMIT 12`
+    );
+
+    const [landings] = await db.query(
+      `SELECT e.page, COUNT(*) AS visits ${firstEventJoin}
+       GROUP BY e.page ORDER BY visits DESC LIMIT 10`
+    );
+
+    const [devices] = await db.query(
+      `SELECT e.device, COUNT(*) AS total ${firstEventJoin}
+       GROUP BY e.device ORDER BY total DESC`
+    );
+
+    const [topPages] = await db.query(
+      `
+      SELECT page, COUNT(DISTINCT session_id) AS visits, COUNT(*) AS views
+      FROM analytics_events
+      WHERE event_name = 'page_view' AND page IS NOT NULL AND ${periodFilter}
       GROUP BY page
-      ORDER BY views DESC
-      LIMIT 10
+      ORDER BY visits DESC, views DESC
+      LIMIT 15
       `
     );
 
-    const [topArticles] = await db.execute(
+    const [topArticles] = await db.query(
       `
-      SELECT article_slug, COUNT(*) AS views
+      SELECT
+        article_slug,
+        SUM(event_name = 'article_view') AS views,
+        COUNT(DISTINCT CASE WHEN event_name = 'article_view' THEN session_id END) AS visits,
+        COALESCE(SUM(CASE WHEN event_name = 'engagement' THEN value END), 0) AS seconds,
+        COUNT(DISTINCT CASE WHEN event_name = 'engagement' THEN session_id END) AS timed_visits,
+        COUNT(DISTINCT CASE WHEN event_name = 'article_progress' AND value >= 50 THEN session_id END) AS half_read,
+        COUNT(DISTINCT CASE WHEN event_name = 'article_progress' AND value >= 100 THEN session_id END) AS full_read
       FROM analytics_events
-      WHERE event_name = 'article_view'
-        AND article_slug IS NOT NULL
-        AND ${periodFilter}
+      WHERE article_slug IS NOT NULL AND ${periodFilter}
       GROUP BY article_slug
-      ORDER BY views DESC
-      LIMIT 10
+      HAVING views > 0
+      ORDER BY visits DESC, views DESC
+      LIMIT 20
       `
     );
 
-    const [devices] = await db.execute(
+    const [clicks] = await db.query(
       `
-      SELECT device, COUNT(*) AS total
+      SELECT event_name, target, COUNT(*) AS total, COUNT(DISTINCT session_id) AS visits
       FROM analytics_events
-      WHERE device IS NOT NULL
+      WHERE event_name IN ('contact_click', 'email_click', 'phone_click', 'linkedin_click', 'outbound_click', 'article_click')
         AND ${periodFilter}
-      GROUP BY device
+      GROUP BY event_name, target
       ORDER BY total DESC
+      LIMIT 25
       `
     );
 
-    const [referrers] = await db.execute(
-      `
-      SELECT referrer, COUNT(*) AS total
-      FROM analytics_events
-      WHERE referrer IS NOT NULL
-        AND referrer != ''
-        AND ${periodFilter}
-      GROUP BY referrer
-      ORDER BY total DESC
-      LIMIT 10
-      `
+    const [[tracking]] = await db.query(
+      `SELECT DATE_FORMAT(MIN(created_at), '%Y-%m-%d') AS engagement_since
+       FROM analytics_events WHERE event_name = 'engagement'`
     );
 
     res.json({
@@ -428,11 +567,17 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
         value,
         label: config.label,
       })),
-      summary: summaryRows[0] || {},
+      summary: summary || {},
+      daily,
+      sources,
+      landings,
+      devices,
       top_pages: topPages,
       top_articles: topArticles,
-      devices,
-      referrers
+      clicks,
+      engagement_since: tracking?.engagement_since || null,
+      // Ancien format conservé pour compatibilité
+      referrers: sources.map((row) => ({ referrer: row.source, total: row.visits })),
     });
   } catch (error) {
     console.error('Erreur stats analytics :', error);
@@ -442,6 +587,7 @@ app.get('/api/admin/analytics', authAdmin, async (req, res) => {
     });
   }
 });
+
 
 app.post('/api/admin/articles', authAdmin, (req, res, next) => {
   upload.single('image')(req, res, (error) => {

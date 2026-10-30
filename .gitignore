@@ -7,3 +7,7 @@ backups/
 *.tgz
 *.tar.gz
 .DS_Store
+
+# Vidages mémoire (core dumps) et artefacts locaux
+core
+core.*
